@@ -22,11 +22,86 @@ enum KnownBrowsers {
         "com.vivaldi.Vivaldi",
         "app.zen-browser.zen",          // Zen Browser
     ]
-    
+
     /// Checks if a bundle ID belongs to a known browser.
     static func isBrowser(_ bundleID: String) -> Bool {
         bundleIDs.contains(bundleID)
     }
+}
+
+// MARK: - Scriptable Player
+
+/// A player Menu Tune reads and controls through AppleScript.
+///
+/// The single source of the players' bundle IDs and scripting names.
+nonisolated enum ScriptablePlayer: CaseIterable, Sendable {
+    case spotify
+    case appleMusic
+
+    /// The player matching `bundleID`, if it is a scriptable one.
+    init?(bundleID: String) {
+        guard let player = Self.allCases.first(where: { $0.bundleID == bundleID }) else {
+            return nil
+        }
+        self = player
+    }
+
+    var bundleID: String {
+        switch self {
+        case .spotify: "com.spotify.client"
+        case .appleMusic: "com.apple.Music"
+        }
+    }
+
+    /// The name AppleScript addresses the app by (`tell application "…"`).
+    var scriptingName: String {
+        switch self {
+        case .spotify: "Spotify"
+        case .appleMusic: "Music"
+        }
+    }
+
+    /// The name used in logs.
+    var displayName: String {
+        switch self {
+        case .spotify: "Spotify"
+        case .appleMusic: "Apple Music"
+        }
+    }
+
+    /// Distributed notification the player posts on play, pause and track changes.
+    var playbackChangeNotification: Notification.Name {
+        switch self {
+        case .spotify: Notification.Name("com.spotify.client.PlaybackStateChanged")
+        case .appleMusic: Notification.Name("com.apple.Music.playerInfo")
+        }
+    }
+
+    /// Track durations are reported in milliseconds by Spotify, in seconds by Music.
+    var durationUnitsPerSecond: Double {
+        switch self {
+        case .spotify: 1000
+        case .appleMusic: 1
+        }
+    }
+}
+
+extension ScriptablePlayer {
+    /// The log category for this player's commands.
+    var logCategory: LogCategory {
+        switch self {
+        case .spotify: .spotify
+        case .appleMusic: .appleMusic
+        }
+    }
+}
+
+// MARK: - Player Icon
+
+/// A player's icon: an image asset for the players Menu Tune knows, an SF Symbol otherwise.
+enum PlayerIcon: Equatable, Sendable {
+    case asset(String)
+    case symbol(String)
 }
 
 // MARK: - Player Type
@@ -38,62 +113,53 @@ enum PlayerType: Sendable, Equatable {
     case browser(bundleID: String)  // Chrome, Safari, Arc, Zen, etc.
     case generic(bundleID: String)  // Any other app
     case none
-    
+
     // MARK: - Capabilities
-    
+
     /// Returns true if this player type supports playback controls.
     var supportsControl: Bool {
-        switch self {
-        case .spotify, .appleMusic:
-            return true
-        case .browser, .generic, .none:
-            return false
-        }
+        scriptablePlayer != nil
     }
-    
-    // MARK: - Icon
-    
-    /// Returns the icon name for this player type.
-    /// For Spotify/Apple Music, returns the asset name.
-    /// For other sources, returns an SF Symbol name (prefixed with "sf.").
-    var iconName: String {
+
+    /// The player to script for this type; `nil` for sources that can't be scripted.
+    var scriptablePlayer: ScriptablePlayer? {
         switch self {
         case .spotify:
-            return "SpotifyIcon"
+            return .spotify
         case .appleMusic:
-            return "AppleMusicIcon"
+            return .appleMusic
         case .browser, .generic, .none:
-            return "sf.music.note"  // SF Symbol prefix
+            return nil
         }
     }
-    
-    /// Returns true if iconName refers to an SF Symbol (prefixed with "sf.").
-    var isSystemIcon: Bool {
-        iconName.hasPrefix("sf.")
+
+    // MARK: - Icon
+
+    /// The icon shown for this player type.
+    var icon: PlayerIcon {
+        switch self {
+        case .spotify: .asset("SpotifyIcon")
+        case .appleMusic: .asset("AppleMusicIcon")
+        case .browser, .generic, .none: .symbol("music.note")
+        }
     }
-    
-    /// Returns the SF Symbol name (without prefix) if this is a system icon.
-    var systemIconName: String? {
-        guard isSystemIcon else { return nil }
-        return String(iconName.dropFirst(3))
-    }
-    
+
     // MARK: - Factory
-    
+
     /// Creates a PlayerType from a bundle identifier.
     static func from(bundleID: String?) -> PlayerType {
         guard let bundleID = bundleID, !bundleID.isEmpty else {
             return .none
         }
-        
-        switch bundleID {
-        case "com.spotify.client":
+
+        switch ScriptablePlayer(bundleID: bundleID) {
+        case .spotify:
             return .spotify
-        case "com.apple.Music":
+        case .appleMusic:
             return .appleMusic
-        case let id where KnownBrowsers.isBrowser(id):
-            return .browser(bundleID: id)
-        default:
+        case nil where KnownBrowsers.isBrowser(bundleID):
+            return .browser(bundleID: bundleID)
+        case nil:
             return .generic(bundleID: bundleID)
         }
     }

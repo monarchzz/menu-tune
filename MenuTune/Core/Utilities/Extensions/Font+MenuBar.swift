@@ -5,23 +5,26 @@
 //  Font extension for menu bar styling.
 //
 
+import AppKit
 import SwiftUI
-
-// MARK: - Font Extension
-
-extension Font {
-    /// Menu bar text font matching system style.
-    static func menuBarText(weight: Font.Weight = .regular) -> Font {
-        return .system(size: NSFont.menuBarFont(ofSize: 0).pointSize, weight: weight)
-    }
-}
 
 // MARK: - NSFont Extension
 
 extension NSFont {
-    /// Returns the system menu bar font with specified size and weight.
-    static func menuBarFont(ofSize size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
-        let fontSize = size > 0 ? size : NSFont.systemFontSize
-        return NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: weight)
+    /// The font the status item's single-line text is drawn with: the system font at the
+    /// menu bar font's size, in `weight`, with the system font's default (proportional)
+    /// digits. `StatusItemModel` measures with this same font to truncate the text, so
+    /// drawing and measuring can't drift apart.
+    static func menuBarText(weight: NSFont.Weight) -> NSFont {
+        .systemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: weight)
+    }
+}
+
+// MARK: - Font Extension
+
+extension Font {
+    /// SwiftUI version of `NSFont.menuBarText(weight:)`, built from the same `NSFont`.
+    static func menuBarText(weight: NSFont.Weight) -> Font {
+        Font(NSFont.menuBarText(weight: weight) as CTFont)
     }
 }

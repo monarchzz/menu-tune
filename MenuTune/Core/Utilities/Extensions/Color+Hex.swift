@@ -5,60 +5,48 @@
 //  Extensions for Color <-> Hex conversion.
 //
 
+import AppKit
 import SwiftUI
 
 extension Color {
+    /// Creates an sRGB color from `RRGGBB` or `RRGGBBAA`, with an optional leading `#`.
+    /// Returns `nil` unless every character is a hex digit.
     init?(hex: String) {
         var hexSanitized = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        hexSanitized = hexSanitized.replacingOccurrences(of: "#", with: "")
-
-        var rgb: UInt64 = 0
-        var r: CGFloat = 0.0
-        var g: CGFloat = 0.0
-        var b: CGFloat = 0.0
-        var a: CGFloat = 1.0
-
-        let length = hexSanitized.count
-        guard Scanner(string: hexSanitized).scanHexInt64(&rgb) else { return nil }
-
-        if length == 6 {
-            r = CGFloat((rgb & 0xFF0000) >> 16) / 255.0
-            g = CGFloat((rgb & 0x00FF00) >> 8) / 255.0
-            b = CGFloat(rgb & 0x0000FF) / 255.0
-        } else if length == 8 {
-            r = CGFloat((rgb & 0xFF00_0000) >> 24) / 255.0
-            g = CGFloat((rgb & 0x00FF_0000) >> 16) / 255.0
-            b = CGFloat((rgb & 0x0000_FF00) >> 8) / 255.0
-            a = CGFloat(rgb & 0x0000_00FF) / 255.0
-        } else {
-            return nil
+        if hexSanitized.hasPrefix("#") {
+            hexSanitized.removeFirst()
         }
 
-        self.init(red: r, green: g, blue: b, opacity: a)
+        guard hexSanitized.count == 6 || hexSanitized.count == 8,
+            hexSanitized.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+            let value = UInt64(hexSanitized, radix: 16)
+        else { return nil }
+
+        let rgba = hexSanitized.count == 6 ? (value << 8) | 0xFF : value
+        self.init(
+            .sRGB,
+            red: Double((rgba >> 24) & 0xFF) / 255,
+            green: Double((rgba >> 16) & 0xFF) / 255,
+            blue: Double((rgba >> 8) & 0xFF) / 255,
+            opacity: Double(rgba & 0xFF) / 255
+        )
     }
 
+    /// The color as sRGB `RRGGBB`, or `RRGGBBAA` when it isn't opaque.
+    /// Colors in other spaces (Display P3, grayscale, …) are converted to sRGB first.
     func toHex() -> String? {
-        // Simple implementation for sRGB
-        guard let components = self.cgColor?.components, components.count >= 3 else {
-            return nil
-        }
+        guard let srgb = NSColor(self).usingColorSpace(.sRGB) else { return nil }
 
-        let r = Float(components[0])
-        let g = Float(components[1])
-        let b = Float(components[2])
-        var a = Float(1.0)
-
-        if components.count >= 4 {
-            a = Float(components[3])
+        func byte(_ component: CGFloat) -> Int {
+            Int((min(max(component, 0), 1) * 255).rounded())
         }
+        let (r, g, b, a) = (
+            byte(srgb.redComponent), byte(srgb.greenComponent), byte(srgb.blueComponent),
+            byte(srgb.alphaComponent)
+        )
 
-        if a != 1.0 {
-            return String(
-                format: "%02lX%02lX%02lX%02lX", lroundf(r * 255), lroundf(g * 255),
-                lroundf(b * 255), lroundf(a * 255))
-        } else {
-            return String(
-                format: "%02lX%02lX%02lX", lroundf(r * 255), lroundf(g * 255), lroundf(b * 255))
-        }
+        return a == 255
+            ? String(format: "%02X%02X%02X", r, g, b)
+            : String(format: "%02X%02X%02X%02X", r, g, b, a)
     }
 }

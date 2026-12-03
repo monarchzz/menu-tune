@@ -33,7 +33,7 @@ final class StatusItemModel {
     var artist: String = ""
     var title: String = ""
     var isPlaying: Bool = false
-    var playerIconName: String = "sf.music.note"
+    var playerIcon: PlayerIcon = PlayerType.none.icon
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -42,11 +42,12 @@ final class StatusItemModel {
         NowPlayingService.shared.publisher
             .receive(on: RunLoop.main)
             .sink { [weak self] state in
-                guard let self = self else { return }
-                self.artist = state.artist
-                self.title = state.title
-                self.isPlaying = state.isPlaying
-                self.playerIconName = state.playerIconName
+                guard let self else { return }
+                // `nil` means nothing is playing: fall back to the idle icon.
+                self.artist = state?.artist ?? ""
+                self.title = state?.title ?? ""
+                self.isPlaying = state?.isPlaying ?? false
+                self.playerIcon = state?.playerIcon ?? PlayerType.none.icon
             }
             .store(in: &cancellables)
     }
@@ -71,9 +72,6 @@ final class StatusItemModel {
         // Show icon if preference enabled, or if nothing else to show
         let showIcon = preferences.showAppIcon || (!showMusicIcon && !showText)
 
-        // Adjust spacing/width for compact view (handled in view, but model can pass flag or adjust max width if needed)
-        // Here we just pass the raw max width, truncation happens in buildText
-
         return StatusItemDisplayOptions(
             showIcon: showIcon,
             showMusicIcon: showMusicIcon,
@@ -84,9 +82,12 @@ final class StatusItemModel {
         )
     }
 
-    /// Builds the display text based on options.
+    /// Builds the single-line display text ("Artist - Title"), truncated to fit `maxWidth`
+    /// when drawn in `font` (pass the font the text is drawn with,
+    /// `NSFont.menuBarText(weight:)`). Empty if not even the ellipsis fits.
     func buildText(
-        displayOptions: StatusItemDisplayOptions, preferences: PreferencesModel, font: NSFont
+        displayOptions: StatusItemDisplayOptions, preferences: PreferencesModel, font: NSFont,
+        maxWidth: CGFloat
     ) -> String {
         let artistText = displayOptions.showArtist ? artist : nil
         let titleText = displayOptions.showTitle ? title : nil
@@ -97,28 +98,61 @@ final class StatusItemModel {
                 separator: (artistText != nil && titleText != nil)
                     ? preferences.customSeparator : "")
 
-        return truncateText(label, font: font, maxWidth: displayOptions.maxWidth)
+        return Self.truncate(label, toFit: maxWidth) {
+            StatusItemLayout.textWidth($0, font: font)
+        }
     }
 
-    // MARK: - Private Methods
-
-    private func measureTextWidth(_ text: String, font: NSFont) -> CGFloat {
-        let attributes = [NSAttributedString.Key.font: font]
-        return (text as NSString).size(withAttributes: attributes).width
+    /// Builds the compact view's two lines, each truncated to fit `maxWidth` in its own
+    /// font. A line is empty when it isn't shown, or when not even the ellipsis fits.
+    func buildCompactLines(
+        displayOptions: StatusItemDisplayOptions, topFont: NSFont, bottomFont: NSFont,
+        maxWidth: CGFloat
+    ) -> (artist: String, title: String) {
+        func line(_ text: String, shown: Bool, font: NSFont) -> String {
+            guard shown else { return "" }
+            return Self.truncate(text, toFit: maxWidth) {
+                StatusItemLayout.textWidth($0, font: font)
+            }
+        }
+        return (
+            line(artist, shown: displayOptions.showArtist, font: topFont),
+            line(title, shown: displayOptions.showTitle, font: bottomFont)
+        )
     }
 
-    private func truncateText(_ text: String, font: NSFont, maxWidth: CGFloat) -> String {
+    // MARK: - Truncation
+
+    /// Truncates `text` with a trailing ellipsis so it fits in `maxWidth` as measured by
+    /// `width`, dropping a dangling separator (" -") before the ellipsis. Returns an empty
+    /// string when not even the ellipsis fits, so the result never exceeds `maxWidth`.
+    static func truncate(
+        _ text: String, toFit maxWidth: CGFloat, width measureTextWidth: (String) -> CGFloat
+    ) -> String {
         let ellipsis = "…"
-        if measureTextWidth(text, font: font) <= maxWidth {
+        if measureTextWidth(text) <= maxWidth {
             return text
         }
-
-        var truncated = text
-        while !truncated.isEmpty && measureTextWidth(truncated + ellipsis, font: font) > maxWidth {
-            truncated = String(truncated.dropLast())
+        if measureTextWidth(ellipsis) > maxWidth {
+            return ""
         }
 
-        truncated = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Binary search for the longest prefix (in characters) that fits with the ellipsis.
+        // The width grows with the prefix length, so this finds the same prefix as dropping
+        // one character at a time, in O(log n) measurements instead of O(n).
+        let characters = Array(text)
+        var low = 0  // longest length known to fit (the ellipsis alone fits, checked above)
+        var high = characters.count - 1  // the full text doesn't fit
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if measureTextWidth(String(characters[..<mid]) + ellipsis) <= maxWidth {
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+
+        var truncated = String(characters[..<low]).trimmingCharacters(in: .whitespacesAndNewlines)
         if truncated.hasSuffix("-") {
             truncated = String(truncated.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }

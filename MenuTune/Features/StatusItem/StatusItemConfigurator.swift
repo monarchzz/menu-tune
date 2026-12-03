@@ -30,10 +30,17 @@ enum StatusItemConfigurator {
     ) {
         guard let button = statusItem.button else { return }
 
-        // Create the SwiftUI view
+        // Create the SwiftUI view. It reports its length (capped at Max Width) whenever the
+        // content changes (track, preferences, font), so no manual layout refresh is
+        // needed for that.
         let contentView = StatusItemView(
             statusModel: statusModel,
-            preferences: preferences
+            preferences: preferences,
+            onWidthChange: { [weak statusItem] width in
+                guard let statusItem, statusItem.length != width else { return }
+                Log.debug("Status item width: \(width)", category: .statusItem)
+                statusItem.length = width
+            }
         )
 
         let hostingView = NSHostingView(rootView: contentView)
@@ -55,13 +62,7 @@ enum StatusItemConfigurator {
         updateLength(statusItem, hostingView: hostingView)
     }
 
-    static func updateLength(_ statusItem: NSStatusItem, hostingView: NSView) {
-        if let hostingView = hostingView as? NSHostingView<StatusItemView> {
-            hostingView.layout()
-        }
-        statusItem.length = hostingView.intrinsicContentSize.width
-    }
-
+    /// Re-lays out the status item after the displays changed.
     static func refreshLayout(_ statusItem: NSStatusItem) {
         guard let button = statusItem.button,
             let hostingView = button.subviews.first as? NSHostingView<StatusItemView>
@@ -75,5 +76,14 @@ enum StatusItemConfigurator {
 
         button.needsLayout = true
         button.layoutSubtreeIfNeeded()
+    }
+
+    private static func updateLength(
+        _ statusItem: NSStatusItem, hostingView: NSHostingView<StatusItemView>
+    ) {
+        hostingView.layout()
+        statusItem.length = StatusItemLayout.itemLength(
+            contentWidth: hostingView.intrinsicContentSize.width,
+            maxWidth: hostingView.rootView.preferences.maxStatusItemWidth)
     }
 }

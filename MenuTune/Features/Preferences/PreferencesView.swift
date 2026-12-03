@@ -33,7 +33,6 @@ enum PreferencesTab: String, CaseIterable, Identifiable {
 struct PreferencesView: View {
 
     @ObservedObject var preferences: PreferencesModel
-    @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: PreferencesTab = .menuBar
 
     // MARK: - Body
@@ -84,31 +83,17 @@ struct PreferencesView: View {
                 Toggle("Compact View", isOn: $preferences.compactView)
 
                 if preferences.compactView {
-                    Picker("Font Weight (Top)", selection: $preferences.fontWeightCompactTop) {
-                        ForEach(MenuBarFontWeight.allCases) { weight in
-                            Text(weight.rawValue.capitalized).tag(weight)
-                        }
-                    }
-
-                    Picker("Font Weight (Bottom)", selection: $preferences.fontWeightCompactBottom)
-                    {
-                        ForEach(MenuBarFontWeight.allCases) { weight in
-                            Text(weight.rawValue.capitalized).tag(weight)
-                        }
-                    }
+                    fontWeightPicker("Font Weight (Top)", selection: $preferences.fontWeightCompactTop)
+                    fontWeightPicker(
+                        "Font Weight (Bottom)", selection: $preferences.fontWeightCompactBottom)
                 } else {
-                    Picker("Font Weight", selection: $preferences.fontWeightNormal) {
-                        ForEach(MenuBarFontWeight.allCases) { weight in
-                            Text(weight.rawValue.capitalized).tag(weight)
-                        }
-                    }
+                    fontWeightPicker("Font Weight", selection: $preferences.fontWeightNormal)
 
                     Picker("Separator", selection: $preferences.customSeparator) {
-                        Text(" - ").tag(" - ")
-                        Text(" · ").tag(" · ")
-                        Text(" | ").tag(" | ")
-                        Text(" / ").tag(" / ")
-                        Text("  ").tag("  ")
+                        ForEach(SeparatorOption.options(including: preferences.customSeparator)) {
+                            option in
+                            Text(option.label).tag(option.value)
+                        }
                     }
                 }
 
@@ -121,6 +106,16 @@ struct PreferencesView: View {
         .formStyle(.grouped)
     }
 
+    private func fontWeightPicker(
+        _ title: LocalizedStringKey, selection: Binding<MenuBarFontWeight>
+    ) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(MenuBarFontWeight.allCases) { weight in
+                Text(weight.rawValue.capitalized).tag(weight)
+            }
+        }
+    }
+
     private var appearanceTab: some View {
         Form {
             Section("Player Window") {
@@ -129,12 +124,21 @@ struct PreferencesView: View {
                     Slider(value: $preferences.blurIntensity, in: 0...1)
                 }
 
+                // No opacity in the picker: "Tint Opacity" below sets it, and the two
+                // would multiply. (A color stored with alpha by an older version keeps
+                // it until another color is picked.)
                 ColorPicker(
                     "Tint Color",
                     selection: Binding(
-                        get: { Color(hex: preferences.hoverTintColorHex) ?? .clear },
-                        set: { preferences.hoverTintColorHex = $0.toHex() ?? "" }
-                    ))
+                        get: { preferences.hoverTintColor },
+                        set: { color in
+                            // Keep the current tint if the color can't be expressed in sRGB.
+                            if let hex = color.toHex() {
+                                preferences.hoverTintColorHex = hex
+                            }
+                        }
+                    ),
+                    supportsOpacity: false)
 
                 VStack(alignment: .leading) {
                     Text("Tint Opacity")
@@ -148,21 +152,43 @@ struct PreferencesView: View {
     private var generalTab: some View {
         Form {
             Section("Startup") {
-                Toggle("Launch at Login", isOn: $preferences.launchAtLogin)
+                Toggle(
+                    "Launch at Login",
+                    isOn: Binding(
+                        get: { preferences.launchAtLogin },
+                        set: { preferences.setLaunchAtLogin($0) }
+                    ))
+
+                if preferences.launchAtLoginNeedsApproval {
+                    HStack {
+                        Text("Allow Menu Tune in Login Items to finish turning this on.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Login Items…") {
+                            LaunchAtLogin.openSystemSettings()
+                        }
+                    }
+                }
+
+                if let error = preferences.launchAtLoginError {
+                    Text("Couldn't change Launch at Login: \(error)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             Section("Dock") {
                 Toggle("Hide Dock Icon", isOn: $preferences.hideDockIcon)
             }
-
-            Section("Refresh") {
-                VStack(alignment: .leading) {
-                    Text("Polling Interval: \(Int(preferences.pollIntervalSeconds))s")
-                    Slider(value: $preferences.pollIntervalSeconds, in: 1...10, step: 1)
-                }
-            }
         }
         .formStyle(.grouped)
+        .onAppear { preferences.refreshLaunchAtLoginStatus() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            preferences.refreshLaunchAtLoginStatus()
+        }
     }
 
     private var aboutTab: some View {

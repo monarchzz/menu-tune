@@ -2,8 +2,7 @@
 //  PlaybackModel.swift
 //  MenuTune
 //
-//  Main model managing playback state with auto-detection and polling.
-//  Uses NowPlayingProvider for universal source detection, AppleScript for controls.
+//  The popover's playback state, mirrored from NowPlayingService.
 //
 
 import Combine
@@ -12,9 +11,9 @@ import SwiftUI
 
 // MARK: - Playback Model
 
-/// Main model managing playback state, auto-detection, and polling.
-/// Uses NowPlayingProvider to detect ANY playing source (including browsers),
-/// but only provides playback controls for Spotify and Apple Music.
+/// The popover's view of `NowPlayingService`'s state, and its playback commands.
+/// Any source is shown (including browsers), but only Spotify and Apple Music can be
+/// controlled.
 @Observable
 @MainActor
 final class PlaybackModel {
@@ -25,15 +24,14 @@ final class PlaybackModel {
     var isPlaying: Bool = false
     var title: String = ""
     var artist: String = ""
-    var album: String = ""
     var totalTime: Double = 1
-    var currentTime: Double = 0
+    /// Self-advancing playback position; read it through `currentTime(at:)`.
+    var position: PlaybackPosition = .zero
     var playerType: PlayerType = .none
     var sourceAppBundleID: String?
 
     // MARK: - Properties
 
-    private var controller: (any MusicPlayerController)?
     private var cancellables = Set<AnyCancellable>()
 
     /// Returns true if the current source supports playback controls.
@@ -41,9 +39,14 @@ final class PlaybackModel {
         playerType.supportsControl
     }
 
-    /// Icon name for the current player type.
-    var playerIconName: String {
-        playerType.iconName
+    /// The playback position at `date` (advances on its own while playing).
+    func currentTime(at date: Date = Date()) -> Double {
+        position.value(at: date, duration: totalTime)
+    }
+
+    /// Icon for the current player type.
+    var playerIcon: PlayerIcon {
+        playerType.icon
     }
 
     // MARK: - Initialization
@@ -53,8 +56,11 @@ final class PlaybackModel {
         NowPlayingService.shared.publisher
             .receive(on: RunLoop.main)
             .sink { [weak self] state in
-                Task { @MainActor in
-                    self?.applyState(state)
+                guard let self else { return }
+                if let state {
+                    self.applyState(state)
+                } else {
+                    self.reset()
                 }
             }
             .store(in: &cancellables)
@@ -62,55 +68,38 @@ final class PlaybackModel {
 
     // MARK: - Public Methods
 
+    // `NowPlayingService.perform` sends the command to the current source's player (only
+    // Spotify and Apple Music can be controlled) and shows its effect right away.
+
     /// Toggles between play and pause (only for controllable sources).
     func togglePlayPause() {
-        guard supportsControl else {
-            Log.debug("Playback control not supported for \(playerType)", category: .playback)
-            return
-        }
-
-        // Let the player-specific controller execute the command
-        controller?.togglePlayPause()
-
-        // Publish optimistic state and schedule authoritative refresh
-        Task { await NowPlayingService.shared.perform(.togglePlayPause) }
+        NowPlayingService.shared.perform(.togglePlayPause)
     }
 
     /// Skips to the next track (only for controllable sources).
     func skipForward() {
-        guard supportsControl else { return }
-
-        controller?.skipForward()
-        Task { await NowPlayingService.shared.perform(.next) }
+        NowPlayingService.shared.perform(.next)
     }
 
     /// Skips to the previous track (only for controllable sources).
     func skipBack() {
-        guard supportsControl else { return }
-
-        controller?.skipBack()
-        Task { await NowPlayingService.shared.perform(.previous) }
+        NowPlayingService.shared.perform(.previous)
     }
 
-    /// Updates the playback position (only for controllable sources).
+    /// Seeks to the given position (only for controllable sources).
+    /// Call once per user gesture (e.g. when a scrub ends), not continuously while dragging.
     func updatePlaybackPosition(to seconds: Double) {
         guard supportsControl else { return }
 
-        controller?.updatePlaybackPosition(to: seconds)
-        currentTime = seconds
-        Task { await NowPlayingService.shared.perform(.seek(seconds: seconds)) }
+        let target = min(max(0, seconds), totalTime)
+        position = PlaybackPosition(elapsed: target, timestamp: Date(), rate: position.rate)
+        NowPlayingService.shared.perform(.seek(seconds: target))
     }
 
     /// Opens the current music app.
     func openMusicApp() {
-        if let bundleID = sourceAppBundleID,
-            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        {
-            NSWorkspace.shared.openApplication(
-                at: url, configuration: NSWorkspace.OpenConfiguration())
-        } else {
-            controller?.openApp()
-        }
+        guard let bundleID = sourceAppBundleID else { return }
+        ScriptService.shared.openApp(bundleID: bundleID)
     }
 
     // MARK: - Private Methods
@@ -119,53 +108,28 @@ final class PlaybackModel {
     private func applyState(_ state: NowPlayingState) {
         title = state.title
         artist = state.artist
-        album = state.album ?? ""
         isPlaying = state.isPlaying
         sourceAppBundleID = state.sourceAppBundleID
         totalTime = state.totalTime > 0 ? state.totalTime : 1
-        currentTime = state.currentTime
+        position = state.position
 
         image = state.artwork
 
         let newPlayerType = PlayerType.from(bundleID: state.sourceAppBundleID)
-        if newPlayerType.supportsControl {
-            setupControllerForType(newPlayerType)
-        } else {
-            controller = nil
+        if newPlayerType != playerType {
             playerType = newPlayerType
-        }
-    }
-
-    /// Sets up the appropriate controller for a player type.
-    private func setupControllerForType(_ type: PlayerType) {
-        guard playerType != type else { return }
-
-        switch type {
-        case .spotify:
-            controller = SpotifyController()
-            playerType = .spotify
-            Log.debug("Controller switched to Spotify", category: .playback)
-        case .appleMusic:
-            controller = AppleMusicController()
-            playerType = .appleMusic
-            Log.debug("Controller switched to Apple Music", category: .playback)
-        default:
-            controller = nil
-            playerType = type
-            Log.debug("Controller set to None (generic source)", category: .playback)
+            Log.debug("Player switched to \(newPlayerType)", category: .playback)
         }
     }
 
     private func reset() {
         title = ""
         artist = ""
-        album = ""
         isPlaying = false
         image = nil
-        currentTime = 0
+        position = .zero
         totalTime = 1
         sourceAppBundleID = nil
         playerType = .none
-        controller = nil
     }
 }
