@@ -7,7 +7,6 @@
 
 import AppKit
 import Combine
-import SwiftUI
 
 /// Main application delegate that manages the menu bar app lifecycle.
 @MainActor
@@ -19,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var popoverManager: PopoverManager!
     private var preferencesWindowController: PreferencesWindowController!
     private var globalEventMonitor: Any?
+    private var screenChangeObserver: NSObjectProtocol?
 
     private let playbackModel = PlaybackModel()
     private let statusModel = StatusItemModel()
@@ -28,42 +28,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - NSApplicationDelegate
 
+    /// The app also hosts the unit tests (`MenuTuneTests`). It must not start then: the
+    /// tests never run scripts or touch the players.
+    private static var isHostingTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !Self.isHostingTests else {
+            Log.info("Hosting tests; not starting Menu Tune", category: .app)
+            return
+        }
         Log.info("Menu Tune starting up...", category: .app)
 
-        // Initialize status item
         setupStatusItem()
-
-        // Initialize popover manager with PlaybackView
         setupPopover()
-
-        // Initialize preferences window controller
         preferencesWindowController = PreferencesWindowController(preferences: preferences)
-
-        // Setup observers
         setupObservers()
-
-        // Setup global click monitor to dismiss popover
+        // Clicks outside the app dismiss the popover.
         setupGlobalEventMonitor()
-
-        // Initial sync of app behavior
         syncAppBehavior()
 
-        // Start NowPlayingService
         NowPlayingService.shared.start()
-        syncPollInterval()
-
-        // Safety timer to ensure layout is correct on all screens
-        Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshStatusItem()
-            }
-        }
 
         Log.info("Menu Tune initialized successfully", category: .app)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !Self.isHostingTests else { return }
         Log.info("Menu Tune shutting down...", category: .app)
 
         NowPlayingService.shared.stop()
@@ -72,6 +64,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let monitor = globalEventMonitor {
             NSEvent.removeMonitor(monitor)
         }
+        if let observer = screenChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Clicking the Dock icon (shown when "Hide Dock Icon" is off) opens Preferences,
+    /// since the app has no main window.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool)
+        -> Bool
+    {
+        guard !Self.isHostingTests else { return true }
+        // Not just `!flag`: the popover panel counts as a visible window, and the Dock
+        // click that dismissed it may not have finished fading it out yet.
+        if preferencesWindowController.window?.isVisible != true {
+            preferencesAction()
+        }
+        return true
     }
 
     // MARK: - Setup Methods
@@ -99,35 +108,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.popoverManager.resize(to: size)
             }
         )
-        popoverManager = PopoverManager(contentView: playbackView, preferences: preferences)
+        popoverManager = PopoverManager(contentView: playbackView)
     }
 
     private func setupObservers() {
         preferences.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                // Delay slightly to allow @AppStorage to update
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    self?.refreshStatusItem()
+                // objectWillChange fires before @AppStorage stores the new value
+                DispatchQueue.main.async {
                     self?.syncAppBehavior()
-                    self?.syncPollInterval()
                 }
             }
             .store(in: &cancellables)
 
-        observeStatusModel()
-    }
-
-    private func observeStatusModel() {
-        withObservationTracking {
-            _ = statusModel.artist
-            _ = statusModel.title
-            _ = statusModel.isPlaying
-            _ = statusModel.playerIconName
-        } onChange: { [weak self] in
-            DispatchQueue.main.async {
+        // The status item sizes itself from StatusItemView's width. Re-lay it out only
+        // when displays change (resolution, menu bar on another screen, etc.).
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.refreshStatusItem()
-                self?.observeStatusModel()
             }
         }
     }
@@ -141,14 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncAppBehavior() {
-        if LaunchAtLogin.isEnabled != preferences.launchAtLogin {
-            LaunchAtLogin.isEnabled = preferences.launchAtLogin
-        }
-
-        // Sync Dock Icon
-        // LSUIElement=true (Info.plist) makes it .accessory by default.
-        // If hideDockIcon is FALSE effectively means "Show Dock Icon".
-        // If hideDockIcon is TRUE means "Hide Dock Icon" (.accessory).
+        // LSUIElement (Info.plist) starts the app as `.accessory`, without a Dock icon;
+        // `.regular` shows one.
         let shouldHide = preferences.hideDockIcon
         let currentPolicy = NSApp.activationPolicy()
 
@@ -157,10 +154,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if !shouldHide && currentPolicy == .accessory {
             NSApp.setActivationPolicy(.regular)
         }
-    }
-
-    private func syncPollInterval() {
-        NowPlayingService.shared.setPollInterval(preferences.pollIntervalSeconds)
     }
 
     // MARK: - Status Bar Actions
@@ -213,11 +206,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func refreshAction() {
         Log.debug("Manual refresh requested", category: .app)
         Task { @MainActor in
-            await NowPlayingService.shared.refresh()
+            await NowPlayingService.shared.refresh(forceArtwork: true)
         }
     }
 
-    @objc private func preferencesAction() {
+    /// Opens the preferences window. Also used by the app menu's "Settings…" command.
+    @objc func preferencesAction() {
         Log.debug("Opening preferences", category: .app)
         popoverManager.dismiss()
         preferencesWindowController.showWindow(nil)

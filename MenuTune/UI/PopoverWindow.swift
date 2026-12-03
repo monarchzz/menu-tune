@@ -86,27 +86,25 @@ final class PopoverWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    // MARK: - Resizing
+    // MARK: - Keyboard
 
-    /// Resize the window to the specified content size, keeping the top-left corner fixed.
-    /// - Parameter size: The new content size.
-    func resize(to size: NSSize) {
-        guard size != self.frame.size else { return }
+    /// Called when the user presses Esc while the panel is key.
+    var onCancel: (() -> Void)?
 
-        let currentFrame = self.frame
-        let heightDelta = size.height - currentFrame.height
-
-        // Adjust Y origin to keep the top edge fixed
-        // (New Y) = (Old Y) - (Height Increase)
-        let newY = currentFrame.origin.y - heightDelta
-
-        let newFrame = NSRect(
-            x: currentFrame.origin.x,
-            y: newY,
-            width: size.width,
-            height: size.height
-        )
-
-        self.setFrame(newFrame, display: true, animate: true)
+    /// Esc arrives here when a view in the panel interprets the key event
+    /// (`interpretKeyEvents` maps Esc to `cancelOperation(_:)`).
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
     }
+
+    /// Esc that no view handled reaches the window as a plain key down.
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == Self.escapeKeyCode {
+            onCancel?()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    private static let escapeKeyCode: UInt16 = 53
 }

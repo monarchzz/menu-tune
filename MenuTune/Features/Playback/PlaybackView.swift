@@ -18,6 +18,8 @@ struct PlaybackView: View {
         static let baseWidth: CGFloat = 300
         static let minHeight: CGFloat = 200
         static let maxHeight: CGFloat = 300
+        /// Very wide artwork is cropped (`scaledToFill`) instead of widening the popover.
+        static let maxWidth: CGFloat = 400
     }
 
     // MARK: - Properties
@@ -25,6 +27,9 @@ struct PlaybackView: View {
     var model: PlaybackModel
     @ObservedObject var preferences: PreferencesModel
     @State private var isHovering = false
+    /// Slider position while the user is dragging it; `nil` otherwise.
+    @State private var scrubTime: Double?
+    @Environment(\.displayScale) private var displayScale
 
     var onOpenPreferences: (() -> Void)?
     var onResize: ((CGSize) -> Void)?
@@ -40,31 +45,21 @@ struct PlaybackView: View {
                     isHovering = hovering
                 }
             }
-            .frame(width: viewSize.width, height: viewSize.height)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .onHover { hovering in
-                withAnimation(.spring(duration: 0.25, bounce: 0.1)) {
-                    isHovering = hovering
-                }
-            }
             .onChange(of: viewSize) { _, newSize in
-                Log.debug("Requesting resize to: \(newSize.width)x\(newSize.height)", category: .ui)
                 onResize?(newSize)
             }
             .onAppear {
-                Log.debug("Initial view size: \(viewSize.width)x\(viewSize.height)", category: .ui)
                 onResize?(viewSize)
             }
     }
 
     // MARK: - Computed Properties
 
-    // MARK: - Computed Properties
-
     /// Dynamic view size based on artwork aspect ratio.
     /// - Standard: Width 300, Height = 300 / AspectRatio.
-    /// - Min Height Check: If Height < 150, Width scales up to maintain AR.
+    /// - Min Height Check: If Height < 200, Width scales up to maintain AR.
     /// - Max Height Constraint: Height capped at 300.
+    /// - Max Width Constraint: Width capped at 400; wider artwork is cropped.
     private var viewSize: CGSize {
         guard let image = model.image, image.size.height > 0, image.size.width > 0 else {
             return CGSize(width: Layout.baseWidth, height: Layout.maxHeight)
@@ -78,20 +73,13 @@ struct PlaybackView: View {
         if heightAtBaseWidth < Layout.minHeight {
             // Too short (wide panoramic image), enforce min height and scale width
             // Height = Width / AR  =>  Width = Height * AR
-            let newWidth = Layout.minHeight * aspectRatio
+            let newWidth = min(Layout.minHeight * aspectRatio, Layout.maxWidth)
             return CGSize(width: newWidth, height: Layout.minHeight)
         } else {
             // Sufficient height or too tall (portrait)
             // Cap height at max height
             return CGSize(width: Layout.baseWidth, height: min(heightAtBaseWidth, Layout.maxHeight))
         }
-    }
-
-    private var hoverTintColor: Color {
-        if let color = Color(hex: preferences.hoverTintColorHex) {
-            return color
-        }
-        return Color.black
     }
 
     /// Blur radius based on preference.
@@ -104,17 +92,17 @@ struct PlaybackView: View {
     @ViewBuilder
     private var content: some View {
         ZStack {
-            // Artwork layer
+            // Artwork layer (blur + tint only dim real artwork behind the controls)
             artworkView
-                .blur(radius: shouldShowOverlay ? blurRadius : 0)
+                .blur(radius: shouldDimArtwork ? blurRadius : 0)
                 .overlay {
-                    if shouldShowOverlay {
-                        hoverTintColor.opacity(preferences.hoverTintOpacity)
+                    if shouldDimArtwork {
+                        preferences.hoverTintColor.opacity(preferences.hoverTintOpacity)
                             .transition(.opacity)
                     }
                 }
 
-            // Controls overlay (appears on hover when artwork is present)
+            // Controls overlay: on hover over artwork, always shown without artwork
             if shouldShowOverlay {
                 controlsOverlay
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
@@ -123,8 +111,14 @@ struct PlaybackView: View {
         .animation(.spring(duration: 0.3, bounce: 0.1), value: isHovering)
     }
 
-    /// Whether to show the controls overlay on hover (when artwork is present).
+    /// Whether to show the controls overlay. With artwork it appears on hover; without
+    /// artwork there is nothing to reveal, so controls stay visible and usable.
     private var shouldShowOverlay: Bool {
+        isHovering || model.image == nil
+    }
+
+    /// Whether to blur and tint the artwork behind the overlay.
+    private var shouldDimArtwork: Bool {
         isHovering && model.image != nil
     }
 
@@ -133,51 +127,50 @@ struct PlaybackView: View {
     @ViewBuilder
     private var artworkView: some View {
         if let nsImage = model.image {
-            // Display artwork with dynamic size
-            Image(nsImage: nsImage)
-                .resizable()
-                .scaledToFill()
+            let layout = ArtworkLayout.layout(
+                pixelSize: ArtworkPixels.size(of: nsImage), in: viewSize,
+                displayScale: displayScale)
+            switch layout {
+            case .fill:
+                artworkImage(nsImage)
+                    .scaledToFill()
+                    .frame(width: viewSize.width, height: viewSize.height)
+                    .clipped()
+            case .inset(let size):
+                // Too few pixels to fill the popover sharply: draw it smaller, over a
+                // blurred copy that fills the popover.
+                ZStack {
+                    artworkImage(nsImage)
+                        .scaledToFill()
+                        .frame(width: viewSize.width, height: viewSize.height)
+                        .blur(radius: 24, opaque: true)
+                        .overlay(Color.black.opacity(0.25))
+                    artworkImage(nsImage)
+                        .frame(width: size.width, height: size.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
+                }
                 .frame(width: viewSize.width, height: viewSize.height)
                 .clipped()
+            }
         } else {
             fallbackArtwork
         }
     }
 
+    private func artworkImage(_ image: NSImage) -> some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+    }
+
+    /// Background used when there is no artwork; the controls overlay is drawn on top.
     private var fallbackArtwork: some View {
-        ZStack {
-            // Gradient background
-            LinearGradient(
-                colors: [Color.gray.opacity(0.4), Color.gray.opacity(0.2)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            // Always visible content for non-controllable or idle state
-            VStack(spacing: 16) {
-                topBar
-                Spacer()
-                // Music note indicator
-                Image(systemName: "music.note")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 48, height: 48)
-                    .foregroundStyle(.white.opacity(0.8))
-                    .symbolRenderingMode(.hierarchical)
-                Spacer()
-                // Track info and source label at the bottom
-                VStack(spacing: 16) {
-                    trackInfo
-                    if !model.supportsControl {
-                        Text(sourceLabel)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.6))
-                    }
-                }
-
-            }
-            .padding(16)
-        }
+        LinearGradient(
+            colors: [Color.gray.opacity(0.4), Color.gray.opacity(0.2)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
         .frame(width: Layout.baseWidth, height: Layout.baseWidth)  // Square fallback
     }
 
@@ -231,23 +224,11 @@ struct PlaybackView: View {
         }
     }
 
-    /// Player icon view that handles both asset and SF Symbol icons.
-    @ViewBuilder
     private var playerIconView: some View {
-        let iconName = model.playerIconName
-        if iconName.hasPrefix("sf.") {
-            // SF Symbol icon (for browser/generic sources)
-            Image(systemName: String(iconName.dropFirst(3)))
-                .resizable()
-                .scaledToFit()
-                .symbolRenderingMode(.hierarchical)
-        } else {
-            // Asset icon (for Spotify/Apple Music)
-            Image(iconName)
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-        }
+        Image(model.playerIcon)
+            .resizable()
+            .scaledToFit()
+            .symbolRenderingMode(.hierarchical)
     }
 
     // MARK: - Center Controls
@@ -273,34 +254,11 @@ struct PlaybackView: View {
     @ViewBuilder
     private var bottomBar: some View {
         VStack(spacing: 8) {
-            // Progress bar with times (shown only for controllable sources)
+            // Progress bar with times (shown only for controllable sources).
+            // Redrawn every second so the position advances without polling the player.
             if model.supportsControl {
-                HStack(alignment: .center, spacing: 8) {
-                    // Current time
-                    Text(formatTime(model.currentTime, styleMatching: model.totalTime))
-                        .font(.body.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .contentTransition(.numericText())
-                        .animation(.spring(duration: 0.2), value: model.currentTime)
-
-                    // Progress slider
-                    CustomSlider(
-                        value: Binding(
-                            get: { model.currentTime },
-                            set: { model.updatePlaybackPosition(to: $0) }
-                        ),
-                        range: 0...max(model.totalTime, 1),
-                        foregroundColor: .white,
-                        trackColor: .white
-                    )
-                    .frame(maxWidth: .infinity)
-
-                    // Total time
-                    Text(formatTime(model.totalTime, styleMatching: model.totalTime))
-                        .font(.body.monospacedDigit())
-                        .foregroundStyle(.white)
-                        .fixedSize(horizontal: true, vertical: false)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    progressRow(currentTime: model.currentTime(at: context.date))
                 }
             }
 
@@ -311,7 +269,37 @@ struct PlaybackView: View {
         }
     }
 
-    /// Label describing the playback source for non-controllable sources.
+    private func progressRow(currentTime: Double) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            // Current time (follows the thumb while scrubbing)
+            let shownTime = scrubTime ?? currentTime
+            Text(formatTime(shownTime, styleMatching: model.totalTime))
+                .font(.body.monospacedDigit())
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: true, vertical: false)
+                .contentTransition(.numericText())
+                .animation(.spring(duration: 0.2), value: shownTime)
+
+            // Progress slider: seeks once when the drag ends
+            CustomSlider(
+                value: currentTime,
+                range: 0...max(model.totalTime, 1),
+                foregroundColor: .white,
+                trackColor: .white,
+                onScrub: { scrubTime = $0 },
+                onCommit: { model.updatePlaybackPosition(to: $0) }
+            )
+            .frame(maxWidth: .infinity)
+
+            // Total time
+            Text(formatTime(model.totalTime, styleMatching: model.totalTime))
+                .font(.body.monospacedDigit())
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    /// Label describing the playback source.
     private var sourceLabel: String {
         switch model.playerType {
         case .browser:
@@ -322,7 +310,7 @@ struct PlaybackView: View {
             return "Apple Music"
         case .spotify:
             return "Spotify"
-        default:
+        case .none:
             return ""
         }
     }

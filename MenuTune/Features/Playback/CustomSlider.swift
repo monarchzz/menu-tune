@@ -10,17 +10,30 @@ import SwiftUI
 // MARK: - Custom Slider
 
 /// Custom slider for playback progress with draggable thumb.
+///
+/// While dragging, the thumb follows the pointer locally and `onScrub` reports the live
+/// position; `onCommit` fires once with the final value when the drag ends, so callers
+/// can seek a single time per gesture instead of on every pointer move.
 struct CustomSlider: View {
 
     // MARK: - Properties
 
-    @Binding var value: Double
+    let value: Double
     let range: ClosedRange<Double>
     let foregroundColor: Color
     let trackColor: Color
+    /// Live position while dragging; `nil` when the drag ends.
+    var onScrub: ((Double?) -> Void)? = nil
+    /// Final position when the drag ends.
+    let onCommit: (Double) -> Void
 
-    @State private var isDragging = false
+    @State private var dragValue: Double?
     @State private var isHovering = false
+
+    private var isDragging: Bool { dragValue != nil }
+
+    /// The value shown: the drag position while scrubbing, otherwise the bound value.
+    private var displayedValue: Double { dragValue ?? value }
 
     private let height: CGFloat = 4
     private let thumbSize: CGFloat = 20
@@ -58,7 +71,9 @@ struct CustomSlider: View {
                     )
                     .offset(x: thumbOffset(in: availableWidth))
                     .frame(maxHeight: .infinity, alignment: .center)
-                    .animation(.spring(duration: 0.3, bounce: 0.3), value: value)
+                    .animation(
+                        isDragging ? nil : .spring(duration: 0.3, bounce: 0.3),
+                        value: displayedValue)
                     .animation(.spring(duration: 0.2, bounce: 0.2), value: isDragging)
                     .animation(.spring(duration: 0.2, bounce: 0.2), value: isHovering)
             }
@@ -70,19 +85,15 @@ struct CustomSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
-                        if !isDragging {
-                            isDragging = true
-                        }
-                        let location = drag.location.x - thumbSize / 2
-                        let clampedX = min(max(0, location), availableWidth)
-                        let relative = clampedX / availableWidth
-                        let newValue =
-                            range.lowerBound + (range.upperBound - range.lowerBound)
-                            * Double(relative)
-                        value = newValue
+                        let newValue = mappedValue(atX: drag.location.x, in: availableWidth)
+                        dragValue = newValue
+                        onScrub?(newValue)
                     }
-                    .onEnded { _ in
-                        isDragging = false
+                    .onEnded { drag in
+                        let finalValue = mappedValue(atX: drag.location.x, in: availableWidth)
+                        dragValue = nil
+                        onScrub?(nil)
+                        onCommit(finalValue)
                     }
             )
             .sensoryFeedback(.selection, trigger: isDragging)
@@ -92,9 +103,17 @@ struct CustomSlider: View {
 
     // MARK: - Private Methods
 
+    /// Maps a horizontal pointer location to a value in `range`.
+    private func mappedValue(atX locationX: CGFloat, in availableWidth: CGFloat) -> Double {
+        guard availableWidth > 0 else { return range.lowerBound }
+        let clampedX = min(max(0, locationX - thumbSize / 2), availableWidth)
+        let relative = Double(clampedX / availableWidth)
+        return range.lowerBound + (range.upperBound - range.lowerBound) * relative
+    }
+
     private func progressWidth(in availableWidth: CGFloat) -> CGFloat {
         guard range.upperBound > range.lowerBound else { return thumbSize / 2 }
-        let clampedValue = max(range.lowerBound, min(range.upperBound, value))
+        let clampedValue = max(range.lowerBound, min(range.upperBound, displayedValue))
         let percent = (clampedValue - range.lowerBound) / (range.upperBound - range.lowerBound)
         return CGFloat(percent) * availableWidth + thumbSize / 2
     }
@@ -110,10 +129,11 @@ struct CustomSlider: View {
     @Previewable @State var value = 50.0
 
     CustomSlider(
-        value: $value,
+        value: value,
         range: 0...100,
         foregroundColor: .white,
-        trackColor: .blue
+        trackColor: .blue,
+        onCommit: { value = $0 }
     )
     .padding()
     .background(.gray)

@@ -14,9 +14,14 @@ on:
 permissions:
   contents: write
 
+env:
+  # The project needs Xcode 26+ (SWIFT_DEFAULT_ACTOR_ISOLATION, SWIFT_APPROACHABLE_CONCURRENCY).
+  # Pinned to a stable release installed on the macos-26 runner image; bump deliberately.
+  XCODE_VERSION: "26.6"
+
 jobs:
   build-and-release:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -25,11 +30,39 @@ jobs:
 
       - name: Select Xcode
         run: |
-          # Find the latest Xcode version available on the runner
-          XCODE_PATH=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          XCODE_PATH="/Applications/Xcode_${XCODE_VERSION}.app"
+          if [ ! -d "$XCODE_PATH" ]; then
+            echo "::error::Xcode ${XCODE_VERSION} not found at $XCODE_PATH. Installed versions:"
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
           echo "Using Xcode at: $XCODE_PATH"
           sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
           xcodebuild -version
+
+      - name: Check Signing Secrets
+        id: signing
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -n "$MACOS_CERTIFICATE" ] && [ -n "$MACOS_CERTIFICATE_PWD" ]; then
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+              echo "notarize=true" >> "$GITHUB_OUTPUT"
+              echo "Developer ID signing and notarization enabled."
+            else
+              echo "notarize=false" >> "$GITHUB_OUTPUT"
+              echo "Developer ID signing enabled; notarization secrets missing, skipping notarization."
+            fi
+          else
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            echo "No signing secrets configured; building an unsigned app."
+          fi
 
       - name: Extract Version Info
         id: vars
@@ -62,6 +95,49 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ steps.vars.outputs.build_number }} \
             build
 
+      - name: Import Signing Certificate
+        id: keychain
+        if: steps.signing.outputs.sign == 'true'
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PWD="$(openssl rand -base64 32)"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERTIFICATE_PWD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT_PATH"
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | grep "Developer ID Application" | head -1 | awk '{print $2}')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No 'Developer ID Application' identity found in MACOS_CERTIFICATE."
+            exit 1
+          fi
+
+          echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Sign App (Hardened Runtime)
+        if: steps.signing.outputs.sign == 'true'
+        run: |
+          APP="build/Build/Products/Release/Menu Tune.app"
+          codesign --force --timestamp --options runtime \
+            --entitlements MenuTune/MenuTune.entitlements \
+            --keychain "${{ steps.keychain.outputs.keychain_path }}" \
+            --sign "${{ steps.keychain.outputs.identity }}" \
+            "$APP"
+          codesign --verify --strict --verbose=2 "$APP"
+          codesign -d --entitlements - "$APP"
+
       - name: Install create-dmg and Build DMG
         run: |
           brew install create-dmg
@@ -75,6 +151,44 @@ jobs:
             --app-drop-link 425 120 \
             "MenuTune-${{ steps.vars.outputs.tag_name }}.dmg" \
             "dist/"
+
+      - name: Sign DMG
+        if: steps.signing.outputs.sign == 'true'
+        run: |
+          DMG="MenuTune-${{ steps.vars.outputs.tag_name }}.dmg"
+          codesign --force --timestamp \
+            --keychain "${{ steps.keychain.outputs.keychain_path }}" \
+            --sign "${{ steps.keychain.outputs.identity }}" \
+            "$DMG"
+          codesign --verify --verbose=2 "$DMG"
+
+      - name: Notarize and Staple DMG
+        if: steps.signing.outputs.notarize == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          DMG="MenuTune-${{ steps.vars.outputs.tag_name }}.dmg"
+          AUTH=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+
+          RESULT=$(xcrun notarytool submit "$DMG" "${AUTH[@]}" --wait --output-format json)
+          echo "$RESULT"
+          STATUS=$(plutil -extract status raw -o - - <<< "$RESULT")
+          if [ "$STATUS" != "Accepted" ]; then
+            SUBMISSION_ID=$(plutil -extract id raw -o - - <<< "$RESULT")
+            xcrun notarytool log "$SUBMISSION_ID" "${AUTH[@]}" || true
+            echo "::error::Notarization failed with status: $STATUS"
+            exit 1
+          fi
+
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+
+      - name: Clean Up Keychain
+        if: always() && steps.keychain.outputs.keychain_path != ''
+        run: security delete-keychain "${{ steps.keychain.outputs.keychain_path }}" || true
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

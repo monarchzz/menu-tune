@@ -10,97 +10,105 @@ import SwiftUI
 // MARK: - Status Item View
 
 /// SwiftUI view displayed in the menu bar status item.
+///
+/// Laid out under `.fixedSize()`, so every part is drawn at its ideal width and SwiftUI
+/// never truncates: the text is truncated up front to the width `StatusItemLayout`
+/// leaves for it, which keeps the whole item within Max Width in both layouts.
 struct StatusItemView: View {
 
     var statusModel: StatusItemModel
     @ObservedObject var preferences: PreferencesModel
 
-    // MARK: - Constants
-
-    private let iconSize: CGFloat = 16
-    private let spacing: CGFloat = 4
-
-    // MARK: - Computed Properties
-
-    private var displayOptions: StatusItemDisplayOptions {
-        statusModel.computeDisplayOptions(preferences: preferences)
-    }
-
-    private var displayText: String {
-        let font = NSFont.menuBarFont(ofSize: 0)
-        return statusModel.buildText(
-            displayOptions: displayOptions, preferences: preferences, font: font)
-    }
+    /// Reports the status item's length (the content width, capped at Max Width) so the
+    /// status item can size itself to fit.
+    var onWidthChange: ((CGFloat) -> Void)?
 
     // MARK: - Body
 
     var body: some View {
-        HStack(spacing: spacing) {
+        // Computed once per render: building the text measures and truncates it, with the
+        // same fonts the text is drawn with below.
+        let displayOptions = statusModel.computeDisplayOptions(preferences: preferences)
+        let compact = preferences.compactView
+        let textWidthBudget = StatusItemLayout.textWidthBudget(
+            maxWidth: displayOptions.maxWidth,
+            showIcon: displayOptions.showIcon,
+            musicNoteWidth: displayOptions.showMusicIcon ? StatusItemLayout.musicNoteWidth : nil,
+            compact: compact)
+
+        let textWeight = preferences.fontWeightNormal.nsWeight
+        let textFont = NSFont.menuBarText(weight: textWeight)
+        let compactTopFont = StatusItemLayout.compactTopFont(
+            weight: preferences.fontWeightCompactTop.nsWeight)
+        let compactBottomFont = StatusItemLayout.compactBottomFont(
+            weight: preferences.fontWeightCompactBottom.nsWeight)
+
+        let displayText =
+            displayOptions.showText && !compact
+            ? statusModel.buildText(
+                displayOptions: displayOptions, preferences: preferences, font: textFont,
+                maxWidth: textWidthBudget)
+            : ""
+        let compactLines =
+            displayOptions.showText && compact
+            ? statusModel.buildCompactLines(
+                displayOptions: displayOptions, topFont: compactTopFont,
+                bottomFont: compactBottomFont, maxWidth: textWidthBudget)
+            : (artist: "", title: "")
+
+        HStack(spacing: StatusItemLayout.spacing) {
             // Player app icon
             if displayOptions.showIcon {
-                let iconName = statusModel.playerIconName
-                if iconName.hasPrefix("sf.") {
-                    Image(systemName: String(iconName.dropFirst(3)))
-                        .renderingMode(.template)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: iconSize, height: iconSize)
+                let icon = statusModel.playerIcon
+                let image = Image(icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: StatusItemLayout.iconSize, height: StatusItemLayout.iconSize)
+                if case .asset = icon {
+                    image.clipShape(Circle())
                 } else {
-                    Image(iconName)
-                        .renderingMode(.template)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: iconSize, height: iconSize)
-                        .clipShape(Circle())
+                    image
                 }
             }
 
             // Music note when playing
             if displayOptions.showMusicIcon {
-                Text("♫")
-                    .font(.system(size: 12))
-                    .contentTransition(.symbolEffect(.replace))
+                Text(StatusItemLayout.musicNote)
+                    .font(Font(StatusItemLayout.musicNoteFont as CTFont))
             }
 
-            // Artist - Title text
-            if displayOptions.showText {
-                if preferences.compactView {
+            // Artist - Title text (empty lines are left out, so they take no spacing)
+            if compact {
+                if !compactLines.artist.isEmpty || !compactLines.title.isEmpty {
                     VStack(alignment: .leading, spacing: -2) {
-                        if displayOptions.showArtist {
-                            Text(statusModel.artist)
+                        if !compactLines.artist.isEmpty {
+                            Text(compactLines.artist)
                                 .lineLimit(1)
-                                .font(
-                                    .system(
-                                        size: 10, weight: preferences.fontWeightCompactTop.weight))
+                                .font(Font(compactTopFont as CTFont))
                         }
-                        if displayOptions.showTitle {
-                            Text(statusModel.title)
+                        if !compactLines.title.isEmpty {
+                            Text(compactLines.title)
                                 .lineLimit(1)
-                                .font(
-                                    .system(
-                                        size: 9, weight: preferences.fontWeightCompactBottom.weight)
-                                )
+                                .font(Font(compactBottomFont as CTFont))
                         }
                     }
-                    .frame(maxWidth: preferences.maxStatusItemWidth)
-                    .padding(.horizontal, 0)
-                } else if !displayText.isEmpty {
-                    Text(displayText)
-                        .font(.menuBarText(weight: preferences.fontWeightNormal.weight))
-                        .lineLimit(1)
-                        .padding(.horizontal, 4)
-                        .contentTransition(.interpolate)
-                        .animation(.spring(duration: 0.3), value: displayText)
                 }
+            } else if !displayText.isEmpty {
+                Text(displayText)
+                    .font(.menuBarText(weight: textWeight))
+                    .lineLimit(1)
+                    .padding(.horizontal, StatusItemLayout.textPadding)
+                    .contentTransition(.interpolate)
+                    .animation(.spring(duration: 0.3), value: displayText)
             }
         }
         .frame(height: 22)
         .fixedSize()
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            onWidthChange?(
+                StatusItemLayout.itemLength(contentWidth: width, maxWidth: displayOptions.maxWidth))
+        }
     }
-
-    // MARK: - Preview
-
-    // Preview disabled - requires full app context
-    //     StatusItemView(statusModel: StatusItemModel(), preferences: PreferencesModel())
-    // }
 }

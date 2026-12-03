@@ -2,7 +2,7 @@
 //  TrackInfoView.swift
 //  MenuTune
 //
-//  Extracted track info display component from PlaybackView.
+//  The popover's track title and artist.
 //
 
 import SwiftUI

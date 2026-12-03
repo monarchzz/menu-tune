@@ -2,7 +2,7 @@
 //  PlaybackControlsView.swift
 //  MenuTune
 //
-//  Extracted playback control buttons from PlaybackView.
+//  The popover's playback buttons.
 //
 
 import SwiftUI
